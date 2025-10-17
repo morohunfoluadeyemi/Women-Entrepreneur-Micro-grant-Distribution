@@ -8,6 +8,12 @@
 (define-constant ERR_GRANT_ALREADY_CLAIMED (err u107))
 (define-constant ERR_GROUP_FULL (err u108))
 
+(define-constant ERR_CANNOT_ENDORSE_SELF (err u109))
+(define-constant ERR_ALREADY_ENDORSED (err u110))
+(define-constant ERR_ENDORSEMENT_COOLDOWN (err u111))
+(define-constant ENDORSEMENT_COOLDOWN_BLOCKS u144)
+(define-constant MIN_REPUTATION_SCORE u0)
+
 (define-constant CONTRACT_OWNER tx-sender)
 (define-constant MAX_GROUP_SIZE u5)
 (define-constant MILESTONE_BLOCKS u144)
@@ -178,4 +184,65 @@
 
 (define-read-only (get-total-groups)
     (var-get total-groups)
+)
+
+(define-map member-reputation principal {
+    total-endorsements: uint,
+    reputation-score: uint,
+    last-endorsement-received: uint
+})
+
+(define-map endorsement-history { endorser: principal, endorsed: principal, group-id: uint } {
+    timestamp: uint,
+    strength: uint
+})
+
+(define-public (endorse-member (endorsed-member principal) (group-id uint) (strength uint))
+    (let (
+        (endorser tx-sender)
+        (group-data (unwrap! (map-get? groups group-id) ERR_GROUP_NOT_FOUND))
+        (endorsed-rep (default-to { 
+            total-endorsements: u0, 
+            reputation-score: u0, 
+            last-endorsement-received: u0 
+        } (map-get? member-reputation endorsed-member)))
+        (endorsement-key { endorser: endorser, endorsed: endorsed-member, group-id: group-id })
+    )
+        (asserts! (not (is-eq endorser endorsed-member)) ERR_CANNOT_ENDORSE_SELF)
+        (asserts! (is-some (index-of (get members group-data) endorser)) ERR_NOT_GROUP_MEMBER)
+        (asserts! (is-some (index-of (get members group-data) endorsed-member)) ERR_NOT_GROUP_MEMBER)
+        (asserts! (get active group-data) ERR_GROUP_NOT_FOUND)
+        (asserts! (and (>= strength u1) (<= strength u10)) ERR_INVALID_AMOUNT)
+        (asserts! (is-none (map-get? endorsement-history endorsement-key)) ERR_ALREADY_ENDORSED)
+        (asserts! (> (- stacks-block-height (get last-endorsement-received endorsed-rep)) ENDORSEMENT_COOLDOWN_BLOCKS) ERR_ENDORSEMENT_COOLDOWN)
+        
+        (map-set endorsement-history endorsement-key {
+            timestamp: stacks-block-height,
+            strength: strength
+        })
+        
+        (map-set member-reputation endorsed-member {
+            total-endorsements: (+ (get total-endorsements endorsed-rep) u1),
+            reputation-score: (+ (get reputation-score endorsed-rep) (* strength u10)),
+            last-endorsement-received: stacks-block-height
+        })
+        
+        (ok true)
+    )
+)
+
+(define-read-only (get-member-reputation (member principal))
+    (default-to { 
+        total-endorsements: u0, 
+        reputation-score: u0, 
+        last-endorsement-received: u0 
+    } (map-get? member-reputation member))
+)
+
+(define-read-only (get-endorsement-details (endorser principal) (endorsed principal) (group-id uint))
+    (map-get? endorsement-history { endorser: endorser, endorsed: endorsed, group-id: group-id })
+)
+
+(define-read-only (has-high-reputation (member principal) (threshold uint))
+    (>= (get reputation-score (get-member-reputation member)) threshold)
 )
