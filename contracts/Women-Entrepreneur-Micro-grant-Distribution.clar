@@ -18,6 +18,13 @@
 (define-constant MAX_GROUP_SIZE u5)
 (define-constant MILESTONE_BLOCKS u144)
 
+(define-constant ERR_INVALID_MULTIPLIER (err u112))
+(define-constant ERR_POOL_NOT_FOUND (err u113))
+(define-constant ERR_ALREADY_CLAIMED_MATCH (err u114))
+(define-constant ERR_TIER_NOT_QUALIFIED (err u115))
+
+(define-data-var total-matching-pools uint u0)
+
 (define-data-var total-groups uint u0)
 (define-data-var contract-balance uint u0)
 
@@ -245,4 +252,102 @@
 
 (define-read-only (has-high-reputation (member principal) (threshold uint))
     (>= (get reputation-score (get-member-reputation member)) threshold)
+)
+
+(define-map matching-pools uint {
+    donor: principal,
+    pool-balance: uint,
+    tier1-threshold: uint,
+    tier1-multiplier: uint,
+    tier2-threshold: uint,
+    tier2-multiplier: uint,
+    tier3-threshold: uint,
+    tier3-multiplier: uint,
+    active: bool,
+    created-at: uint
+})
+
+(define-map group-matching-claims { group-id: uint, pool-id: uint } {
+    claimed: bool,
+    matched-amount: uint,
+    tier-achieved: uint,
+    claim-block: uint
+})
+
+(define-public (create-matching-pool (amount uint) (t1-threshold uint) (t1-mult uint) (t2-threshold uint) (t2-mult uint) (t3-threshold uint) (t3-mult uint))
+    (let ((pool-id (+ (var-get total-matching-pools) u1)))
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (and (>= t1-mult u10) (<= t1-mult u50)) ERR_INVALID_MULTIPLIER)
+        (asserts! (and (>= t2-mult u10) (<= t2-mult u100)) ERR_INVALID_MULTIPLIER)
+        (asserts! (and (>= t3-mult u10) (<= t3-mult u200)) ERR_INVALID_MULTIPLIER)
+        (asserts! (< t1-threshold t2-threshold) ERR_INVALID_AMOUNT)
+        (asserts! (< t2-threshold t3-threshold) ERR_INVALID_AMOUNT)
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (map-set matching-pools pool-id {
+            donor: tx-sender,
+            pool-balance: amount,
+            tier1-threshold: t1-threshold,
+            tier1-multiplier: t1-mult,
+            tier2-threshold: t2-threshold,
+            tier2-multiplier: t2-mult,
+            tier3-threshold: t3-threshold,
+            tier3-multiplier: t3-mult,
+            active: true,
+            created-at: stacks-block-height
+        })
+        (var-set total-matching-pools pool-id)
+        (ok pool-id)
+    )
+)
+
+(define-public (claim-matching-grant (group-id uint) (pool-id uint))
+    (let (
+        (group-data (unwrap! (map-get? groups group-id) ERR_GROUP_NOT_FOUND))
+        (pool-data (unwrap! (map-get? matching-pools pool-id) ERR_POOL_NOT_FOUND))
+        (claimer tx-sender)
+        (claim-key { group-id: group-id, pool-id: pool-id })
+        (group-score (get milestones-met group-data))
+        (tier (if (>= group-score (get tier3-threshold pool-data)) u3
+              (if (>= group-score (get tier2-threshold pool-data)) u2
+              (if (>= group-score (get tier1-threshold pool-data)) u1 u0))))
+        (multiplier (if (is-eq tier u3) (get tier3-multiplier pool-data)
+                    (if (is-eq tier u2) (get tier2-multiplier pool-data)
+                    (if (is-eq tier u1) (get tier1-multiplier pool-data) u0))))
+        (base-grant (/ (get grant-amount group-data) (get member-count group-data)))
+        (matched-amount (/ (* base-grant multiplier) u100))
+    )
+        (asserts! (is-eq claimer (get leader group-data)) ERR_UNAUTHORIZED)
+        (asserts! (get active pool-data) ERR_POOL_NOT_FOUND)
+        (asserts! (> tier u0) ERR_TIER_NOT_QUALIFIED)
+        (asserts! (is-none (map-get? group-matching-claims claim-key)) ERR_ALREADY_CLAIMED_MATCH)
+        (asserts! (>= (get pool-balance pool-data) matched-amount) ERR_INSUFFICIENT_FUNDS)
+        (try! (as-contract (stx-transfer? matched-amount tx-sender claimer)))
+        (map-set matching-pools pool-id (merge pool-data { pool-balance: (- (get pool-balance pool-data) matched-amount) }))
+        (map-set group-matching-claims claim-key { claimed: true, matched-amount: matched-amount, tier-achieved: tier, claim-block: stacks-block-height })
+        (ok matched-amount)
+    )
+)
+
+(define-read-only (get-matching-pool-info (pool-id uint))
+    (map-get? matching-pools pool-id)
+)
+
+(define-read-only (get-group-matching-eligibility (group-id uint) (pool-id uint))
+    (let (
+        (group-data (unwrap! (map-get? groups group-id) ERR_GROUP_NOT_FOUND))
+        (pool-data (unwrap! (map-get? matching-pools pool-id) ERR_POOL_NOT_FOUND))
+        (score (get milestones-met group-data))
+    )
+        (ok {
+            qualified: (>= score (get tier1-threshold pool-data)),
+            tier: (if (>= score (get tier3-threshold pool-data)) u3
+                  (if (>= score (get tier2-threshold pool-data)) u2
+                  (if (>= score (get tier1-threshold pool-data)) u1 u0))),
+            group-score: score
+        })
+    )
+)
+
+(define-read-only (get-matching-claim-status (group-id uint) (pool-id uint))
+    (map-get? group-matching-claims { group-id: group-id, pool-id: pool-id })
 )
